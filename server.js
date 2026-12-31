@@ -1,13 +1,55 @@
+require('dotenv').config();
+
 const express = require('express');
 const http = require('http');
 const cors = require('cors');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const { Server } = require('socket.io');
 
 const PORT = Number(process.env.PORT || 3000);
-const MAX_MESSAGES_PER_ROOM = 100;
-const EMPTY_ROOM_TTL_MS = Number(process.env.EMPTY_ROOM_TTL_MINUTES || 60) * 60 * 1000;
+const MONGODB_URI = process.env.MONGODB_URI;
+const MAX_MESSAGES_PER_ROOM = Number(process.env.MAX_MESSAGES_PER_ROOM || 200);
 const MAX_TEXT_LENGTH = 1000;
+
+if (!MONGODB_URI) {
+  console.error('Missing MONGODB_URI in environment variables (.env).');
+  process.exit(1);
+}
+
+// ---- Mongoose Schemas (strictly isolated by roomCode) ----
+const roomSchema = new mongoose.Schema(
+  {
+    code: { type: String, required: true, unique: true, uppercase: true, trim: true, index: true },
+    name: { type: String, required: true, trim: true, maxlength: 30 },
+    passcodeHash: { type: String, default: null },
+    createdAt: { type: Date, default: Date.now },
+    lastActiveAt: { type: Date, default: Date.now },
+  },
+  { versionKey: false },
+);
+
+const messageSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    roomCode: { type: String, required: true, uppercase: true, index: true },
+    type: { type: String, enum: ['user', 'system'], required: true },
+    senderId: { type: String, default: null },
+    senderName: { type: String, default: null },
+    text: { type: String, required: true, maxlength: MAX_TEXT_LENGTH },
+    ts: { type: Number, required: true, index: true },
+  },
+  { versionKey: false },
+);
+
+messageSchema.index({ roomCode: 1, ts: 1 });
+
+const Room = mongoose.model('Room', roomSchema);
+const Message = mongoose.model('Message', messageSchema);
+
+// Active connected members per room (live presence, in-memory)
+// roomCode -> Map<socketId, { id, nickname, joinedAt }>
+const liveMembers = new Map();
 
 const app = express();
 app.use(cors());
@@ -16,41 +58,29 @@ app.use(express.json());
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
-    origin: process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : '*',
+    origin: process.env.ALLOWED_ORIGINS && process.env.ALLOWED_ORIGINS !== '*'
+      ? process.env.ALLOWED_ORIGINS.split(',').map((s) => s.trim())
+      : '*',
     methods: ['GET', 'POST'],
   },
   pingTimeout: 25000,
   pingInterval: 10000,
 });
 
-/**
- * Isolated in-memory rooms map:
- * roomCode -> {
- *   code: string,
- *   name: string,
- *   passcodeHash: string | null,
- *   hostSocketId: string | null,
- *   members: Map<socketId, { id: string, nickname: string, joinedAt: number }>,
- *   messages: Array<{ id, roomCode, type: 'user'|'system', senderId?, senderName?, text, ts }>,
- *   cleanupTimer: NodeJS.Timeout | null,
- *   createdAt: number,
- * }
- */
-const rooms = new Map();
-
 function hashPin(pin) {
   return crypto.createHash('sha256').update(String(pin)).digest('hex');
 }
 
-function makeRoomCode() {
+async function generateUniqueRoomCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < 25; attempt++) {
     let code = '';
     const bytes = crypto.randomBytes(6);
     for (let i = 0; i < 6; i++) {
       code += chars[bytes[i] % chars.length];
     }
-    if (!rooms.has(code)) return code;
+    const exists = await Room.exists({ code });
+    if (!exists) return code;
   }
   return crypto.randomBytes(4).toString('hex').toUpperCase();
 }
@@ -60,180 +90,206 @@ function cleanName(raw, fallback) {
   return v || fallback;
 }
 
-function serializeMembers(room) {
-  return Array.from(room.members.values()).map((m) => ({
-    id: m.id,
-    nickname: m.nickname,
-    joinedAt: m.joinedAt,
+function getMemberList(code) {
+  const map = liveMembers.get(code);
+  if (!map) return [];
+  return Array.from(map.values());
+}
+
+function addLiveMember(code, socketId, nickname) {
+  let map = liveMembers.get(code);
+  if (!map) {
+    map = new Map();
+    liveMembers.set(code, map);
+  }
+  const member = { id: socketId, nickname, joinedAt: Date.now() };
+  map.set(socketId, member);
+  return member;
+}
+
+function removeLiveMember(code, socketId) {
+  const map = liveMembers.get(code);
+  if (!map) return null;
+  const member = map.get(socketId) || null;
+  map.delete(socketId);
+  if (map.size === 0) liveMembers.delete(code);
+  return member;
+}
+
+async function fetchRecentMessages(roomCode) {
+  const docs = await Message.find({ roomCode })
+    .sort({ ts: -1 })
+    .limit(MAX_MESSAGES_PER_ROOM)
+    .lean();
+  return docs.reverse().map((d) => ({
+    id: d.id,
+    roomCode: d.roomCode,
+    type: d.type,
+    senderId: d.senderId || undefined,
+    senderName: d.senderName || undefined,
+    text: d.text,
+    ts: d.ts,
   }));
 }
 
-function pushMessage(room, msg) {
-  room.messages.push(msg);
-  if (room.messages.length > MAX_MESSAGES_PER_ROOM) {
-    room.messages.splice(0, room.messages.length - MAX_MESSAGES_PER_ROOM);
-  }
+async function saveAndReturnMessage(data) {
+  const doc = {
+    id: crypto.randomUUID(),
+    roomCode: data.roomCode,
+    type: data.type,
+    senderId: data.senderId || null,
+    senderName: data.senderName || null,
+    text: data.text,
+    ts: Date.now(),
+  };
+  await Message.create(doc);
+  await Room.updateOne({ code: data.roomCode }, { $set: { lastActiveAt: new Date() } });
+  return {
+    id: doc.id,
+    roomCode: doc.roomCode,
+    type: doc.type,
+    senderId: doc.senderId || undefined,
+    senderName: doc.senderName || undefined,
+    text: doc.text,
+    ts: doc.ts,
+  };
 }
 
-function leaveCurrentRoom(socket, reasonText) {
+async function leaveCurrentRoom(socket, reasonText) {
   const code = socket.data.roomCode;
   if (!code) return;
 
-  const room = rooms.get(code);
   socket.leave(code);
   socket.data.roomCode = null;
   socket.data.nickname = null;
 
-  if (!room) return;
+  const member = removeLiveMember(code, socket.id);
+  if (!member) return;
 
-  const member = room.members.get(socket.id);
-  room.members.delete(socket.id);
-
-  if (member) {
-    const sysMsg = {
-      id: crypto.randomUUID(),
+  try {
+    const sysMsg = await saveAndReturnMessage({
       roomCode: code,
       type: 'system',
-      text: `${member.nickname} ${reasonText || 'வெளியேறினார்'}`,
-      ts: Date.now(),
-    };
-    pushMessage(room, sysMsg);
+      text: `${member.nickname} ${reasonText || 'left the room'}`,
+    });
     io.to(code).emit('chat:message', sysMsg);
-    io.to(code).emit('room:members', serializeMembers(room));
-    io.to(code).emit('chat:typing', { socketId: socket.id, nickname: member.nickname, isTyping: false });
+  } catch (err) {
+    console.error('Error saving leave system message:', err.message);
   }
 
-  if (room.members.size === 0) {
-    if (room.cleanupTimer) clearTimeout(room.cleanupTimer);
-    room.cleanupTimer = setTimeout(() => {
-      const check = rooms.get(code);
-      if (check && check.members.size === 0) {
-        rooms.delete(code);
-      }
-    }, EMPTY_ROOM_TTL_MS);
-  }
+  io.to(code).emit('room:members', getMemberList(code));
+  io.to(code).emit('chat:typing', {
+    socketId: socket.id,
+    nickname: member.nickname,
+    isTyping: false,
+  });
 }
 
-// Health check endpoint (useful for Render / Railway / uptime monitoring)
+// ---- Health Endpoints ----
 app.get('/', (_req, res) => {
   res.json({
     ok: true,
     service: 'tamil-calendar-chat-server',
-    activeRooms: rooms.size,
+    db: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+    liveRooms: liveMembers.size,
   });
 });
 
 app.get('/health', (_req, res) => {
-  res.json({ ok: true, activeRooms: rooms.size, uptimeSec: Math.floor(process.uptime()) });
+  res.json({
+    ok: mongoose.connection.readyState === 1,
+    db: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+    liveRooms: liveMembers.size,
+    uptimeSec: Math.floor(process.uptime()),
+  });
 });
 
+// ---- Socket.IO Events ----
 io.on('connection', (socket) => {
   socket.data.roomCode = null;
   socket.data.nickname = null;
 
-  socket.on('room:create', (payload, ack) => {
+  socket.on('room:create', async (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
     try {
-      leaveCurrentRoom(socket, 'அறையை விட்டு வெளியேறினார்');
+      await leaveCurrentRoom(socket, 'left the room');
 
-      const nickname = cleanName(payload?.nickname, 'பயனர்');
-      const roomName = cleanName(payload?.roomName, 'தனி அறை');
+      const nickname = cleanName(payload?.nickname, 'Guest');
+      const roomName = cleanName(payload?.roomName, 'Private Room');
       const rawPin = String(payload?.passcode || '').trim();
       const passcodeHash = rawPin ? hashPin(rawPin) : null;
-      const code = makeRoomCode();
+      const code = await generateUniqueRoomCode();
 
-      const room = {
-        code,
-        name: roomName,
-        passcodeHash,
-        hostSocketId: socket.id,
-        members: new Map(),
-        messages: [],
-        cleanupTimer: null,
-        createdAt: Date.now(),
-      };
-
-      const member = { id: socket.id, nickname, joinedAt: Date.now() };
-      room.members.set(socket.id, member);
-      rooms.set(code, room);
+      await Room.create({ code, name: roomName, passcodeHash });
 
       socket.join(code);
       socket.data.roomCode = code;
       socket.data.nickname = nickname;
+      addLiveMember(code, socket.id, nickname);
 
-      const sysMsg = {
-        id: crypto.randomUUID(),
+      const sysMsg = await saveAndReturnMessage({
         roomCode: code,
         type: 'system',
-        text: `${nickname} அறையை உருவாக்கினார்`,
-        ts: Date.now(),
-      };
-      pushMessage(room, sysMsg);
+        text: `${nickname} created the room`,
+      });
 
       reply({
         ok: true,
         roomCode: code,
-        roomName: room.name,
+        roomName,
         hasPasscode: Boolean(passcodeHash),
         selfId: socket.id,
-        members: serializeMembers(room),
-        messages: room.messages,
+        members: getMemberList(code),
+        messages: [sysMsg],
       });
     } catch (err) {
-      reply({ ok: false, error: 'அறை உருவாக்க முடியவில்லை' });
+      console.error('room:create error:', err.message);
+      reply({ ok: false, error: 'Could not create room. Please try again.' });
     }
   });
 
-  socket.on('room:join', (payload, ack) => {
+  socket.on('room:join', async (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
     try {
       const code = String(payload?.roomCode || '').trim().toUpperCase();
       if (!code || code.length < 4) {
-        reply({ ok: false, error: 'சரியான அறை எண்ணை உள்ளிடவும்' });
+        reply({ ok: false, error: 'Please enter a valid room code.' });
         return;
       }
 
-      const room = rooms.get(code);
+      const room = await Room.findOne({ code }).lean();
       if (!room) {
-        reply({ ok: false, error: 'இந்த அறை காணப்படவில்லை' });
+        reply({ ok: false, error: 'Room not found. Check the room code.' });
         return;
       }
 
       if (room.passcodeHash) {
         const rawPin = String(payload?.passcode || '').trim();
         if (!rawPin || hashPin(rawPin) !== room.passcodeHash) {
-          reply({ ok: false, error: 'தவறான அறை கடவுச்சொல் (PIN)' });
+          reply({ ok: false, error: 'Incorrect room PIN.' });
           return;
         }
       }
 
-      leaveCurrentRoom(socket, 'அறையை விட்டு வெளியேறினார்');
+      await leaveCurrentRoom(socket, 'left the room');
 
-      if (room.cleanupTimer) {
-        clearTimeout(room.cleanupTimer);
-        room.cleanupTimer = null;
-      }
-
-      const nickname = cleanName(payload?.nickname, 'பயனர்');
-      const member = { id: socket.id, nickname, joinedAt: Date.now() };
-      room.members.set(socket.id, member);
-
+      const nickname = cleanName(payload?.nickname, 'Guest');
       socket.join(code);
       socket.data.roomCode = code;
       socket.data.nickname = nickname;
+      addLiveMember(code, socket.id, nickname);
 
-      const sysMsg = {
-        id: crypto.randomUUID(),
+      const sysMsg = await saveAndReturnMessage({
         roomCode: code,
         type: 'system',
-        text: `${nickname} இணைந்தார்`,
-        ts: Date.now(),
-      };
-      pushMessage(room, sysMsg);
+        text: `${nickname} joined the room`,
+      });
 
-      // Broadcast strictly to THIS room only
+      const messages = await fetchRecentMessages(code);
+
+      // Strictly notify only sockets in THIS room
       socket.to(code).emit('chat:message', sysMsg);
-      io.to(code).emit('room:members', serializeMembers(room));
+      io.to(code).emit('room:members', getMemberList(code));
 
       reply({
         ok: true,
@@ -241,49 +297,57 @@ io.on('connection', (socket) => {
         roomName: room.name,
         hasPasscode: Boolean(room.passcodeHash),
         selfId: socket.id,
-        members: serializeMembers(room),
-        messages: room.messages,
+        members: getMemberList(code),
+        messages,
       });
     } catch (err) {
-      reply({ ok: false, error: 'அறையில் இணைய முடியவில்லை' });
+      console.error('room:join error:', err.message);
+      reply({ ok: false, error: 'Could not join room. Please try again.' });
     }
   });
 
-  socket.on('chat:send', (payload, ack) => {
+  socket.on('chat:send', async (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
-    const code = socket.data.roomCode;
-    if (!code) {
-      reply({ ok: false, error: 'நீங்கள் எந்த அறையிலும் இல்லை' });
-      return;
+    try {
+      const code = socket.data.roomCode;
+      if (!code) {
+        reply({ ok: false, error: 'You are not in a room.' });
+        return;
+      }
+
+      const map = liveMembers.get(code);
+      if (!map || !map.has(socket.id)) {
+        reply({ ok: false, error: 'Room connection lost. Please rejoin.' });
+        return;
+      }
+
+      const text = String(payload?.text || '').trim().slice(0, MAX_TEXT_LENGTH);
+      if (!text) {
+        reply({ ok: false, error: 'Cannot send an empty message.' });
+        return;
+      }
+
+      const msg = await saveAndReturnMessage({
+        roomCode: code,
+        type: 'user',
+        senderId: socket.id,
+        senderName: socket.data.nickname || 'Guest',
+        text,
+      });
+
+      // Strict room isolation: ONLY members inside `code` receive this message
+      io.to(code).emit('chat:message', msg);
+      io.to(code).emit('chat:typing', {
+        socketId: socket.id,
+        nickname: msg.senderName,
+        isTyping: false,
+      });
+
+      reply({ ok: true, id: msg.id });
+    } catch (err) {
+      console.error('chat:send error:', err.message);
+      reply({ ok: false, error: 'Failed to send message.' });
     }
-
-    const room = rooms.get(code);
-    if (!room || !room.members.has(socket.id)) {
-      reply({ ok: false, error: 'அறை இணைப்பு துண்டிக்கப்பட்டது' });
-      return;
-    }
-
-    const text = String(payload?.text || '').trim().slice(0, MAX_TEXT_LENGTH);
-    if (!text) {
-      reply({ ok: false, error: 'வெற்று செய்தி அனுப்ப முடியாது' });
-      return;
-    }
-
-    const msg = {
-      id: crypto.randomUUID(),
-      roomCode: code,
-      type: 'user',
-      senderId: socket.id,
-      senderName: socket.data.nickname || 'பயனர்',
-      text,
-      ts: Date.now(),
-    };
-
-    pushMessage(room, msg);
-    // Strict room isolation: ONLY sockets inside `code` receive this event
-    io.to(code).emit('chat:message', msg);
-    io.to(code).emit('chat:typing', { socketId: socket.id, nickname: msg.senderName, isTyping: false });
-    reply({ ok: true, id: msg.id });
   });
 
   socket.on('chat:typing', (payload) => {
@@ -291,21 +355,34 @@ io.on('connection', (socket) => {
     if (!code) return;
     socket.to(code).emit('chat:typing', {
       socketId: socket.id,
-      nickname: socket.data.nickname || 'பயனர்',
+      nickname: socket.data.nickname || 'Guest',
       isTyping: Boolean(payload?.isTyping),
     });
   });
 
-  socket.on('room:leave', (ack) => {
-    leaveCurrentRoom(socket, 'வெளியேறினார்');
+  socket.on('room:leave', async (ack) => {
+    await leaveCurrentRoom(socket, 'left the room');
     if (typeof ack === 'function') ack({ ok: true });
   });
 
   socket.on('disconnect', () => {
-    leaveCurrentRoom(socket, 'இணைப்பு துண்டிக்கப்பட்டது');
+    leaveCurrentRoom(socket, 'disconnected').catch(() => {});
   });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`tamil-calendar-chat-server listening on http://0.0.0.0:${PORT}`);
-});
+async function start() {
+  try {
+    await mongoose.connect(MONGODB_URI, {
+      serverSelectionTimeoutMS: 10000,
+    });
+    console.log('MongoDB connected successfully.');
+    server.listen(PORT, '0.0.0.0', () => {
+      console.log(`tamil-calendar-chat-server listening on http://0.0.0.0:${PORT}`);
+    });
+  } catch (err) {
+    console.error('MongoDB connection failed:', err.message);
+    process.exit(1);
+  }
+}
+
+start();
