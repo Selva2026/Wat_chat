@@ -51,6 +51,9 @@ const Message = mongoose.model('Message', messageSchema);
 // roomCode -> Map<socketId, { id, nickname, joinedAt }>
 const liveMembers = new Map();
 
+// Active consensus room delete requests (roomCode -> { requestId, requesterId, requesterName, requiredIds: Set, approvedIds: Set })
+const deleteRequests = new Map();
+
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -166,6 +169,27 @@ async function leaveCurrentRoom(socket, reasonText) {
   const member = removeLiveMember(code, socket.id);
   if (!member) return;
 
+  // Re-evaluate any pending room delete vote if this member leaves/disconnects
+  const pending = deleteRequests.get(code);
+  if (pending) {
+    pending.requiredIds.delete(socket.id);
+    pending.approvedIds.delete(socket.id);
+    if (pending.requiredIds.size === 0) {
+      deleteRequests.delete(code);
+    } else if (pending.approvedIds.size >= pending.requiredIds.size) {
+      await executeRoomDelete(code, pending.requesterName);
+      return;
+    } else {
+      io.to(code).emit('room:delete-progress', {
+        roomCode: code,
+        requestId: pending.requestId,
+        requesterName: pending.requesterName,
+        approvedCount: pending.approvedIds.size,
+        totalCount: pending.requiredIds.size,
+      });
+    }
+  }
+
   try {
     const sysMsg = await saveAndReturnMessage({
       roomCode: code,
@@ -183,6 +207,30 @@ async function leaveCurrentRoom(socket, reasonText) {
     nickname: member.nickname,
     isTyping: false,
   });
+}
+
+async function executeRoomDelete(code, initiatedBy) {
+  deleteRequests.delete(code);
+  const memberIds = Array.from((liveMembers.get(code) || new Map()).keys());
+  liveMembers.delete(code);
+
+  await Message.deleteMany({ roomCode: code });
+  await Room.deleteOne({ code });
+
+  io.to(code).emit('room:deleted', {
+    roomCode: code,
+    text: `Room permanently deleted (requested by ${initiatedBy}).`,
+  });
+
+  // Remove all sockets from the deleted Socket.IO room
+  for (const sid of memberIds) {
+    const s = io.sockets.sockets.get(sid);
+    if (s) {
+      s.leave(code);
+      s.data.roomCode = null;
+      s.data.nickname = null;
+    }
+  }
 }
 
 // ---- Health Endpoints ----
@@ -397,6 +445,105 @@ io.on('connection', (socket) => {
     } catch (err) {
       console.error('chat:clear error:', err.message);
       reply({ ok: false, error: 'Failed to clear chat.' });
+    }
+  });
+
+  socket.on('room:delete-request', async (ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    try {
+      const code = socket.data.roomCode;
+      if (!code) {
+        reply({ ok: false, error: 'You are not in a room.' });
+        return;
+      }
+      const membersMap = liveMembers.get(code);
+      if (!membersMap || !membersMap.has(socket.id)) {
+        reply({ ok: false, error: 'Room connection lost.' });
+        return;
+      }
+
+      if (deleteRequests.has(code)) {
+        reply({ ok: false, error: 'A delete request is already waiting for approval.' });
+        return;
+      }
+
+      const requesterName = socket.data.nickname || 'Guest';
+      const requiredIds = new Set(membersMap.keys());
+
+      // Only 1 member online -> delete immediately
+      if (requiredIds.size <= 1) {
+        await executeRoomDelete(code, requesterName);
+        reply({ ok: true, deleted: true });
+        return;
+      }
+
+      const requestId = crypto.randomUUID();
+      const approvedIds = new Set([socket.id]);
+      deleteRequests.set(code, {
+        requestId,
+        requesterId: socket.id,
+        requesterName,
+        requiredIds,
+        approvedIds,
+      });
+
+      const progressPayload = {
+        roomCode: code,
+        requestId,
+        requesterName,
+        approvedCount: approvedIds.size,
+        totalCount: requiredIds.size,
+      };
+
+      io.to(code).emit('room:delete-progress', progressPayload);
+      socket.to(code).emit('room:delete-prompt', progressPayload);
+
+      reply({ ok: true, deleted: false, ...progressPayload });
+    } catch (err) {
+      console.error('room:delete-request error:', err.message);
+      reply({ ok: false, error: 'Could not start room delete request.' });
+    }
+  });
+
+  socket.on('room:delete-vote', async (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    try {
+      const code = socket.data.roomCode;
+      const pending = code ? deleteRequests.get(code) : null;
+      if (!code || !pending || pending.requestId !== payload?.requestId) {
+        reply({ ok: false, error: 'Delete request is no longer active.' });
+        return;
+      }
+
+      const voterName = socket.data.nickname || 'Guest';
+      if (!payload?.approve) {
+        deleteRequests.delete(code);
+        io.to(code).emit('room:delete-cancelled', {
+          roomCode: code,
+          requestId: pending.requestId,
+          text: `${voterName} rejected the room delete request.`,
+        });
+        reply({ ok: true, cancelled: true });
+        return;
+      }
+
+      pending.approvedIds.add(socket.id);
+      if (pending.approvedIds.size >= pending.requiredIds.size) {
+        await executeRoomDelete(code, pending.requesterName);
+        reply({ ok: true, deleted: true });
+      } else {
+        io.to(code).emit('room:delete-progress', {
+          roomCode: code,
+          requestId: pending.requestId,
+          requesterName: pending.requesterName,
+          approvedCount: pending.approvedIds.size,
+          totalCount: pending.requiredIds.size,
+        });
+        reply({ ok: true, deleted: false });
+      }
+    } catch (err) {
+      console.error('room:delete-vote error:', err.message);
+      reply({ ok: false, error: 'Could not submit vote.' });
     }
   });
 
