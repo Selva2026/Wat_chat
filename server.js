@@ -350,6 +350,56 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('chat:delete', async (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    try {
+      const code = socket.data.roomCode;
+      const messageId = String(payload?.messageId || '').trim();
+      if (!code || !messageId) {
+        reply({ ok: false, error: 'Invalid delete request.' });
+        return;
+      }
+
+      // Strictly scoped to THIS room only
+      const result = await Message.deleteOne({ id: messageId, roomCode: code, type: 'user' });
+      if (result.deletedCount === 0) {
+        reply({ ok: false, error: 'Message not found.' });
+        return;
+      }
+
+      io.to(code).emit('chat:deleted', { roomCode: code, messageId });
+      reply({ ok: true, messageId });
+    } catch (err) {
+      console.error('chat:delete error:', err.message);
+      reply({ ok: false, error: 'Failed to delete message.' });
+    }
+  });
+
+  socket.on('chat:clear', async (ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    try {
+      const code = socket.data.roomCode;
+      if (!code) {
+        reply({ ok: false, error: 'You are not in a room.' });
+        return;
+      }
+
+      // Strictly clear messages ONLY for THIS roomCode
+      await Message.deleteMany({ roomCode: code });
+      const notice = await saveAndReturnMessage({
+        roomCode: code,
+        type: 'system',
+        text: `${socket.data.nickname || 'Guest'} cleared the chat`,
+      });
+
+      io.to(code).emit('chat:cleared', { roomCode: code, notice });
+      reply({ ok: true });
+    } catch (err) {
+      console.error('chat:clear error:', err.message);
+      reply({ ok: false, error: 'Failed to clear chat.' });
+    }
+  });
+
   socket.on('chat:typing', (payload) => {
     const code = socket.data.roomCode;
     if (!code) return;
