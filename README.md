@@ -1,4 +1,4 @@
-# Tamil Calendar Private Room Chat Server (Node.js + Socket.IO)
+# Room Chat Server (Node.js + Socket.IO)
 
 Isolated, live room-based chat server with **no push/local notifications** and **strict per-room message isolation**.
 
